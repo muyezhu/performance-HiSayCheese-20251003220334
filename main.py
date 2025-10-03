@@ -4,7 +4,7 @@ import magic
 import os # Added os import
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, status # Added status
 from sqlalchemy.orm import Session
-from typing import Optional # Added Optional
+from typing import Optional, List # Added Optional and List
 from pydantic import BaseModel # Added BaseModel import
 import os # To get environment variables
 from google.cloud import vision
@@ -12,8 +12,7 @@ from google.cloud import vision
 from PIL import Image as PILImage
 import io
 
-# JSONResponse is not strictly needed if returning Pydantic model with status_code
-# from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse
 
 from db.database import create_db_and_tables, get_db
 from db import crud
@@ -80,6 +79,26 @@ async def scan_for_malware(contents: bytes) -> bool:
     # Simulate some async work if needed, e.g., await asyncio.sleep(0.01)
     return True
 
+
+async def detect_faces_in_image(client, contents: bytes):
+    """
+    Detects faces in an image using the provided Google Cloud Vision API client.
+    Returns the raw face annotations from the API and an error message if any.
+    """
+    try:
+        image = vision.Image(content=contents)
+        logger.info("Performing face detection via Vision API.")
+        face_response = client.face_detection(image=image)
+
+        if face_response.error.message:
+            logger.error(f'Face detection error from Vision API: {face_response.error.message}')
+            return None, f"Vision API Error: {face_response.error.message}"
+
+        return face_response.face_annotations, None
+    except Exception as e:
+        logger.error(f"An exception occurred during face detection API call: {e}")
+        return None, "Face detection failed due to an internal server error."
+
 # Content moderation function using Google Cloud Vision API
 async def moderate_image_content(contents: bytes) -> ContentModerationResult:
     """
@@ -104,47 +123,39 @@ async def moderate_image_content(contents: bytes) -> ContentModerationResult:
 
         image = vision.Image(content=contents)
 
-        # Perform Face Detection
-        logger.info("Performing face detection via Vision API.")
-        face_response = client.face_detection(image=image)
-        faces = face_response.face_annotations
+        # Perform face detection using the reusable function
+        faces, error_message = await detect_faces_in_image(client, contents)
+        if error_message:
+            return ContentModerationResult(is_approved=False, rejection_reason=error_message)
 
         is_portrait = False
-        portrait_rejection_reason = "No clear portrait found or face is not prominent." # Updated reason
-        MIN_FACE_TO_IMAGE_AREA_RATIO = 0.05 # 5% - configurable
+        portrait_rejection_reason = "No clear portrait found or face is not prominent."
+        MIN_FACE_TO_IMAGE_AREA_RATIO = 0.05  # 5% - configurable
 
         if faces:
             image_area = img_width * img_height
-            if image_area == 0: # Avoid division by zero if image dimensions are invalid
-                 logger.error("Image area is zero, cannot calculate face ratio.")
-                 return ContentModerationResult(is_approved=False, rejection_reason="Invalid image dimensions.")
+            if image_area == 0:
+                logger.error("Image area is zero, cannot calculate face ratio.")
+                return ContentModerationResult(is_approved=False, rejection_reason="Invalid image dimensions.")
 
             for face in faces:
-                # Get bounding box vertices
                 vertices = face.bounding_poly.vertices
-                # Calculate face bounding box area
-                # Ensure vertices exist and are as expected (at least 2 for min/max to be meaningful)
-                if len(vertices) < 2: continue # Should not happen with valid Vision API response
+                if len(vertices) < 4: continue
 
                 face_width = max(v.x for v in vertices) - min(v.x for v in vertices)
                 face_height = max(v.y for v in vertices) - min(v.y for v in vertices)
                 face_area = face_width * face_height
 
-                # Check detection confidence and area ratio
                 if face.detection_confidence > 0.75 and (face_area / image_area) >= MIN_FACE_TO_IMAGE_AREA_RATIO:
                     is_portrait = True
                     portrait_rejection_reason = None
-                    logger.info(f"Portrait detected: Face area {face_area}, Image area {image_area}, Ratio {face_area/image_area:.2f}, Confidence {face.detection_confidence:.2f}")
-                    break # Found a suitable portrait face
-            if not is_portrait: # Log if faces were found but none met criteria
-                 logger.info("Faces detected, but none met the prominence or confidence criteria for a portrait.")
+                    logger.info(f"Portrait detected: Confidence {face.detection_confidence:.2f}, Ratio {face_area/image_area:.2f}")
+                    break
+            
+            if not is_portrait:
+                logger.info("Faces detected, but none met the portrait criteria.")
         else:
             logger.info("No faces detected by Vision API.")
-
-        if face_response.error.message:
-            logger.error(f'Face detection error from Vision API: {face_response.error.message}')
-            # If API call itself had an error, consider it a moderation failure.
-            return ContentModerationResult(is_approved=False, rejection_reason=f"Face detection failed: {face_response.error.message}")
 
         # If not a portrait, reject immediately based on policy
         if not is_portrait:
@@ -327,3 +338,51 @@ async def upload_image(file: UploadFile = File(...), db: Session = Depends(get_d
             color_profile=image_data_to_create.color_profile
         )
         return db_image
+
+
+@app.get("/api/analysis/faces/{image_id}", response_model=List[models.FaceDetection], status_code=status.HTTP_200_OK)
+async def get_face_analysis(image_id: uuid.UUID, db: Session = Depends(get_db)):
+    # 1. Retrieve image metadata from the database
+    db_image = crud.get_image(db, image_id=image_id)
+    if not db_image:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+
+    # 2. Check if the image has a filepath (i.e., was approved and saved)
+    if not db_image.filepath:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Face analysis cannot be performed on a rejected image that was not saved."
+        )
+
+    # 3. Read image contents from the file system
+    try:
+        with open(db_image.filepath, "rb") as f:
+            contents = f.read()
+    except IOError:
+        logger.error(f"Could not read image file for analysis: {db_image.filepath}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not read image file.")
+
+    # 4. Perform face detection
+    client = vision.ImageAnnotatorClient()
+    faces, error_message = await detect_faces_in_image(client, contents)
+    if error_message:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=error_message)
+
+    # 5. Process the results into the response model
+    detections = []
+    if faces:
+        for face in faces:
+            vertices = face.bounding_poly.vertices
+            if len(vertices) == 4:
+                x = min(v.x for v in vertices)
+                y = min(v.y for v in vertices)
+                width = max(v.x for v in vertices) - x
+                height = max(v.y for v in vertices) - y
+
+                detection = models.FaceDetection(
+                    bounding_box=models.BoundingBox(x=x, y=y, width=width, height=height),
+                    confidence=face.detection_confidence
+                )
+                detections.append(detection)
+
+    return detections

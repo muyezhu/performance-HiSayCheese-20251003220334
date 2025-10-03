@@ -43,6 +43,18 @@ class NumberSchema(NumberBase):
     class Config:
         orm_mode = True
 
+
+# Pydantic models for Face Detection
+class BoundingBox(BaseModel):
+    x: int
+    y: int
+    width: int
+    height: int
+
+class FaceDetection(BaseModel):
+    bounding_box: BoundingBox
+    confidence: float
+
 # Pydantic schema for creating an Image
 class ImageCreate(BaseModel):
     filename: str

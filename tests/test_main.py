@@ -3,6 +3,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+from unittest import mock
 import pytest
 from fastapi import UploadFile, File, Depends, HTTPException, status
 from fastapi.testclient import TestClient
@@ -20,7 +21,10 @@ from db.database import create_db_and_tables, SessionLocal, engine, get_db # Ass
 
 # --- Test Setup & Fixtures ---
 
-client = TestClient(app)
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as c:
+        yield c
 
 # Minimal valid file headers (approximate for testing, python-magic might be stricter)
 MINIMAL_JPG_CONTENT = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c\x0b\x0b\x0c\x19\x12\x13\x15\x14\x11\x14\x18\x16\x12\x18\x15\x1c\x1e\x1d\x1a\x1c\x18\x1a\x15\x14\xff\xc9\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xd2\xcf\x20\xff\xd9"
@@ -70,7 +74,8 @@ def create_dummy_file_for_upload(filename: str, content: bytes, content_type: st
 
 # --- Test Cases ---
 
-def test_upload_valid_jpg():
+@pytest.mark.usefixtures("mock_moderate_content_approve_fixture")
+def test_upload_valid_jpg(client):
     file_to_upload = create_dummy_file_for_upload("test.jpg", MINIMAL_JPG_CONTENT, "image/jpeg")
     response = client.post("/api/images/upload", files={"file": file_to_upload})
 
@@ -94,7 +99,8 @@ def test_upload_valid_jpg():
     finally:
         db.close()
 
-def test_upload_valid_png():
+@pytest.mark.usefixtures("mock_moderate_content_approve_fixture")
+def test_upload_valid_png(client):
     file_to_upload = create_dummy_file_for_upload("test.png", MINIMAL_PNG_CONTENT, "image/png")
     response = client.post("/api/images/upload", files={"file": file_to_upload})
 
@@ -104,7 +110,8 @@ def test_upload_valid_png():
     assert data["filepath"].endswith(".png")
     assert os.path.exists(data["filepath"])
 
-def test_upload_valid_webp():
+@pytest.mark.usefixtures("mock_moderate_content_approve_fixture")
+def test_upload_valid_webp(client):
     file_to_upload = create_dummy_file_for_upload("test.webp", MINIMAL_WEBP_CONTENT, "image/webp")
     response = client.post("/api/images/upload", files={"file": file_to_upload})
 
@@ -114,19 +121,19 @@ def test_upload_valid_webp():
     assert data["filepath"].endswith(".webp")
     assert os.path.exists(data["filepath"])
 
-def test_upload_pdf_unsupported_type():
+def test_upload_pdf_unsupported_type(client):
     pdf_content = b"%PDF-1.4 fake content. This is definitely not an image."
     file_to_upload = create_dummy_file_for_upload("test.pdf", pdf_content, "application/pdf")
     response = client.post("/api/images/upload", files={"file": file_to_upload})
     assert response.status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, response.text
 
-def test_upload_too_large():
+def test_upload_too_large(client):
     large_content = b"a" * (MAX_FILE_SIZE_BYTES + 1)
     file_to_upload = create_dummy_file_for_upload("large.jpg", large_content, "image/jpeg") # Content type doesn't matter as size check is first
     response = client.post("/api/images/upload", files={"file": file_to_upload})
-    assert response.status_code == status.HTTP_413_PAYLOAD_TOO_LARGE, response.text
+    assert response.status_code == status.HTTP_413_CONTENT_TOO_LARGE, response.text
 
-def test_upload_corrupted_image_as_jpg_extension_but_text_content():
+def test_upload_corrupted_image_as_jpg_extension_but_text_content(client):
     corrupted_content = b"This is just plain text, not a jpg."
     # Client claims it's image/jpeg due to filename, but python-magic will detect text/plain.
     file_to_upload = create_dummy_file_for_upload("corrupted.jpg", corrupted_content, "image/jpeg")
@@ -137,7 +144,8 @@ def test_upload_corrupted_image_as_jpg_extension_but_text_content():
     assert "Unsupported file type" in response.json()["detail"]
     assert "text/plain" in response.json()["detail"] # Check if detected type is mentioned
 
-def test_unique_filename_generation():
+@pytest.mark.usefixtures("mock_moderate_content_approve_fixture")
+def test_unique_filename_generation(client):
     file1_to_upload = create_dummy_file_for_upload("same_name.jpg", MINIMAL_JPG_CONTENT, "image/jpeg")
     file2_to_upload = create_dummy_file_for_upload("same_name.jpg", MINIMAL_JPG_CONTENT, "image/jpeg")
 
@@ -166,13 +174,13 @@ def test_unique_filename_generation():
     assert os.path.exists(data1["filepath"])
     assert os.path.exists(data2["filepath"])
 
-def test_health_check_get_number_not_set():
+def test_health_check_get_number_not_set(client):
     # Assuming the number is not set by default after cleanup
     response = client.get("/health")
     assert response.status_code == status.HTTP_404_NOT_FOUND # If no number is set
     assert response.json() == {"message": "No number set yet"}
 
-def test_root_endpoint():
+def test_root_endpoint(client):
     response = client.get("/")
     assert response.status_code == status.HTTP_200_OK
     assert response.json() == {"message": "Hello World"}
@@ -241,7 +249,7 @@ async def test_moderate_content_approved():
 
         assert result.is_approved is True
         assert result.rejection_reason is None
-        mock_pil_open.assert_called_once_with(pytest.ANY) # Check PILImage.open was called
+        mock_pil_open.assert_called_once_with(mock.ANY) # Check PILImage.open was called
         mock_vision_client_constructor.assert_called_once() # Check client was initialized
         mock_vision_client_instance.face_detection.assert_called_once()
         mock_vision_client_instance.safe_search_detection.assert_called_once()
@@ -351,7 +359,7 @@ async def test_moderate_content_vision_face_detection_api_error():
         result = await moderate_image_content(MINIMAL_WEBP_BYTES_FOR_MODERATION)
 
         assert result.is_approved is False
-        assert result.rejection_reason == "Face detection failed: API internal error"
+        assert result.rejection_reason == "Vision API Error: API internal error"
         mock_vision_client_instance.face_detection.assert_called_once()
         mock_vision_client_instance.safe_search_detection.assert_not_called()
 
@@ -479,10 +487,9 @@ def mock_file_system_operations_fixture(mocker):
 
 # --- Test Cases for Image Upload Metadata ---
 
-@pytest.mark.usefixtures("mock_moderate_content_approve_fixture", "mock_file_system_operations_fixture")
 class TestImageUploadMetadata:
 
-    def test_upload_jpeg_metadata(self, client):
+    def test_upload_jpeg_metadata(self, client, mock_moderate_content_approve_fixture, mock_file_system_operations_fixture):
         img_bytes = create_dummy_image_bytes(width=120, height=80, img_format="JPEG")
         filesize = len(img_bytes)
 
@@ -505,7 +512,7 @@ class TestImageUploadMetadata:
         assert data["rejection_reason"] is None
         assert UPLOAD_DIR in data["filepath"] # Path comes from mock_file_system_operations_fixture
 
-    def test_upload_png_metadata(self, client):
+    def test_upload_png_metadata(self, client, mock_moderate_content_approve_fixture, mock_file_system_operations_fixture):
         img_bytes = create_dummy_image_bytes(width=100, height=60, img_format="PNG")
         filesize = len(img_bytes)
 
@@ -528,7 +535,7 @@ class TestImageUploadMetadata:
         assert data["rejection_reason"] is None
         assert UPLOAD_DIR in data["filepath"]
 
-    def test_upload_jpeg_with_exif_orientation(self, client):
+    def test_upload_jpeg_with_exif_orientation(self, client, mock_moderate_content_approve_fixture, mock_file_system_operations_fixture):
         orientation_tag_id = 0x0112 # Orientation
         orientation_value = 3 # Rotate 180 degrees
         img_bytes = create_dummy_image_bytes(
@@ -553,7 +560,7 @@ class TestImageUploadMetadata:
         assert data["color_profile"] == "RGB"
         assert data["rejection_reason"] is None
 
-    def test_upload_jpeg_no_exif_data(self, client):
+    def test_upload_jpeg_no_exif_data(self, client, mock_moderate_content_approve_fixture, mock_file_system_operations_fixture):
         # create_dummy_image_bytes by default creates JPEG with no EXIF unless specified
         img_bytes = create_dummy_image_bytes(width=80, height=50, img_format="JPEG")
         filesize = len(img_bytes)
@@ -574,7 +581,7 @@ class TestImageUploadMetadata:
         assert data["color_profile"] == "RGB"
         assert data["rejection_reason"] is None
 
-    def test_upload_jpeg_minimal_exif_no_orientation(self, client):
+    def test_upload_jpeg_minimal_exif_no_orientation(self, client, mock_moderate_content_approve_fixture, mock_file_system_operations_fixture):
         # Provide some other EXIF tag, but not orientation
         other_exif_tag_id = 0x010F # Make (Camera Manufacturer)
         other_exif_value = "TestCam"
@@ -619,9 +626,151 @@ async def test_moderate_content_general_exception_during_api_call():
         result = await moderate_image_content(MINIMAL_WEBP_BYTES_FOR_MODERATION)
 
         assert result.is_approved is False
-        assert result.rejection_reason == "Content moderation check failed due to an internal error."
+        assert result.rejection_reason == "Face detection failed due to an internal server error."
         mock_pil_open.assert_called_once()
         mock_vision_client_constructor.assert_called_once()
         mock_vision_client_instance.face_detection.assert_called_once() # Attempted
         mock_vision_client_instance.safe_search_detection.assert_not_called() # Should not be reached
-```
+
+
+# --- Tests for Face Analysis Endpoint ---
+
+@pytest.mark.usefixtures("cleanup_upload_dir_and_db_records")
+class TestFaceAnalysisEndpoint:
+
+    @pytest.fixture
+    def db_session(self):
+        """Provides a database session for the test."""
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def create_image_record(self, db: Session, approved: bool = True, filename: str = "test.jpg") -> models.Image:
+        """Helper function to create an image record in the DB and a dummy file if approved."""
+        filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.jpg") if approved else None
+        
+        image_data = models.ImageCreate(
+            filename=filename,
+            filepath=filepath,
+            filesize=12345,
+            mimetype='image/jpeg',
+            width=100,
+            height=100,
+            rejection_reason=None if approved else "Test rejection"
+        )
+        db_image = crud.create_image(db=db, image=image_data, width=100, height=100)
+
+        if approved and filepath:
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            with open(filepath, "wb") as f:
+                f.write(MINIMAL_JPG_CONTENT)
+        
+        return db_image
+
+    @pytest.mark.asyncio
+    async def test_get_face_analysis_single_face(self, client, db_session):
+        db_image = self.create_image_record(db_session, approved=True)
+
+        mock_face = MagicMock()
+        mock_face.detection_confidence = 0.98
+        mock_face.bounding_poly.vertices = [
+            MagicMock(x=10, y=20), MagicMock(x=60, y=20),
+            MagicMock(x=60, y=80), MagicMock(x=10, y=80)
+        ]
+
+        with patch('main.vision.ImageAnnotatorClient') as mock_constructor:
+            mock_instance = mock_constructor.return_value
+            mock_instance.face_detection.return_value.face_annotations = [mock_face]
+            mock_instance.face_detection.return_value.error.message = ""
+
+            response = client.get(f"/api/analysis/faces/{db_image.id}")
+
+            assert response.status_code == status.HTTP_200_OK
+            data = response.json()
+            assert len(data) == 1
+            face = data[0]
+            assert face['confidence'] == 0.98
+            assert face['bounding_box'] == {'x': 10, 'y': 20, 'width': 50, 'height': 60}
+
+    @pytest.mark.asyncio
+    async def test_get_face_analysis_multiple_faces(self, client, db_session):
+        db_image = self.create_image_record(db_session, approved=True)
+
+        mock_face1 = MagicMock()
+        mock_face1.detection_confidence = 0.95
+        mock_face1.bounding_poly.vertices = [
+            MagicMock(x=5, y=10), MagicMock(x=25, y=10),
+            MagicMock(x=25, y=30), MagicMock(x=5, y=30)
+        ]
+        
+        mock_face2 = MagicMock()
+        mock_face2.detection_confidence = 0.85
+        mock_face2.bounding_poly.vertices = [
+            MagicMock(x=50, y=60), MagicMock(x=90, y=60),
+            MagicMock(x=90, y=95), MagicMock(x=50, y=95)
+        ]
+
+        with patch('main.vision.ImageAnnotatorClient') as mock_constructor:
+            mock_instance = mock_constructor.return_value
+            mock_instance.face_detection.return_value.face_annotations = [mock_face1, mock_face2]
+            mock_instance.face_detection.return_value.error.message = ""
+
+            response = client.get(f"/api/analysis/faces/{db_image.id}")
+
+            assert response.status_code == status.HTTP_200_OK
+            data = response.json()
+            assert len(data) == 2
+            assert data[0]['confidence'] == 0.95
+            assert data[1]['confidence'] == 0.85
+
+    @pytest.mark.asyncio
+    async def test_get_face_analysis_no_faces(self, client, db_session):
+        db_image = self.create_image_record(db_session, approved=True)
+
+        with patch('main.vision.ImageAnnotatorClient') as mock_constructor:
+            mock_instance = mock_constructor.return_value
+            mock_instance.face_detection.return_value.face_annotations = []
+            mock_instance.face_detection.return_value.error.message = ""
+
+            response = client.get(f"/api/analysis/faces/{db_image.id}")
+
+            assert response.status_code == status.HTTP_200_OK
+            assert response.json() == []
+
+    def test_get_face_analysis_image_not_found(self, client):
+        non_existent_uuid = uuid.uuid4()
+        response = client.get(f"/api/analysis/faces/{non_existent_uuid}")
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert response.json()['detail'] == "Image not found."
+
+    def test_get_face_analysis_rejected_image(self, client, db_session):
+        db_image = self.create_image_record(db_session, approved=False)
+        response = client.get(f"/api/analysis/faces/{db_image.id}")
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert "rejected image" in response.json()['detail']
+
+    @pytest.mark.asyncio
+    async def test_get_face_analysis_vision_api_error(self, client, db_session):
+        db_image = self.create_image_record(db_session, approved=True)
+        
+        with patch('main.vision.ImageAnnotatorClient') as mock_constructor:
+            mock_instance = mock_constructor.return_value
+            mock_instance.face_detection.return_value.error.message = "Vision API is down"
+            mock_instance.face_detection.return_value.face_annotations = []
+
+            response = client.get(f"/api/analysis/faces/{db_image.id}")
+
+            assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+            assert response.json()['detail'] == "Vision API Error: Vision API is down"
+
+    def test_get_face_analysis_file_read_error(self, client, db_session):
+        db_image = self.create_image_record(db_session, approved=True)
+
+        with patch('builtins.open', mock_open()) as mock_file:
+            mock_file.side_effect = IOError("Permission denied")
+            response = client.get(f"/api/analysis/faces/{db_image.id}")
+
+            assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+            assert response.json()['detail'] == "Could not read image file."
