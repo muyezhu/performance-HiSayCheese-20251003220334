@@ -197,7 +197,7 @@ from unittest.mock import MagicMock, patch, mock_open
 # If main.ContentModerationResult is pydantic model imported from pydantic
 # and models.ContentModerationResult is something else, ensure correct import.
 # Based on previous subtasks, ContentModerationResult is defined in main.py
-from main import moderate_image_content, ContentModerationResult
+from main import moderate_image_content, ContentModerationResult, FaceDetectionBoundingBox
 from google.cloud import vision # For vision.Likelihood constants
 
 # Using the existing MINIMAL_WEBP_CONTENT for test image bytes
@@ -444,6 +444,31 @@ def create_dummy_image_bytes(
 
     return img_byte_arr.getvalue()
 
+
+def create_saved_image_and_record(filename: str, content: bytes = b"sample", mimetype: str = "image/jpeg") -> tuple[str, str]:
+    """Helper that creates an image file in the uploads directory and persists a database record."""
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    filepath = os.path.join(UPLOAD_DIR, filename)
+    with open(filepath, "wb") as f:
+        f.write(content)
+
+    db = SessionLocal()
+    try:
+        image = models.Image(
+            filename=filename,
+            filepath=filepath,
+            filesize=len(content),
+            mimetype=mimetype,
+        )
+        db.add(image)
+        db.commit()
+        db.refresh(image)
+        image_id = str(image.id)
+    finally:
+        db.close()
+
+    return image_id, filepath
+
 # --- Fixtures for Metadata Tests ---
 
 @pytest.fixture
@@ -624,4 +649,50 @@ async def test_moderate_content_general_exception_during_api_call():
         mock_vision_client_constructor.assert_called_once()
         mock_vision_client_instance.face_detection.assert_called_once() # Attempted
         mock_vision_client_instance.safe_search_detection.assert_not_called() # Should not be reached
-```
+
+
+def test_face_detection_endpoint_with_detected_faces():
+    image_id, image_path = create_saved_image_and_record("face.jpg")
+
+    mocked_detections = [
+        FaceDetectionBoundingBox(x=10, y=20, width=80, height=90, confidence=0.95),
+        FaceDetectionBoundingBox(x=150, y=50, width=70, height=70, confidence=0.88),
+    ]
+
+    with patch("main.detect_faces_in_image", return_value=mocked_detections) as mock_detector:
+        response = client.get(f"/api/analysis/faces/{image_id}")
+
+    assert response.status_code == status.HTTP_200_OK, response.text
+    data = response.json()
+
+    assert data["image_id"] == image_id
+    assert os.path.abspath(data["image_path"]) == os.path.abspath(image_path)
+    assert data["model"] == "opencv_haar_cascade"
+    assert len(data["detections"]) == 2
+    assert data["detections"][0]["confidence"] == pytest.approx(0.95, rel=1e-3)
+    assert data["inference_seconds"] >= 0
+    mock_detector.assert_called_once_with(os.path.abspath(image_path))
+
+
+def test_face_detection_endpoint_supports_path_reference():
+    _, image_path = create_saved_image_and_record("path_face.jpg")
+
+    with patch("main.detect_faces_in_image", return_value=[]) as mock_detector:
+        response = client.get(f"/api/analysis/faces/{image_path}")
+
+    assert response.status_code == status.HTTP_200_OK, response.text
+    data = response.json()
+
+    assert data["image_id"] is None
+    assert os.path.abspath(data["image_path"]) == os.path.abspath(image_path)
+    assert data["detections"] == []
+    mock_detector.assert_called_once_with(os.path.abspath(image_path))
+
+
+def test_face_detection_endpoint_handles_missing_image():
+    missing_id = str(uuid.uuid4())
+    response = client.get(f"/api/analysis/faces/{missing_id}")
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    response = client.get("/api/analysis/faces/uploads/images/missing.jpg")
+    assert response.status_code == status.HTTP_404_NOT_FOUND

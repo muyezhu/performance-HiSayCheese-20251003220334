@@ -2,15 +2,17 @@
 import uuid
 import magic
 import os # Added os import
+import time
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, status # Added status
 from sqlalchemy.orm import Session
-from typing import Optional # Added Optional
+from typing import Optional, List # Added Optional
 from pydantic import BaseModel # Added BaseModel import
 import os # To get environment variables
 from google.cloud import vision
 # from google.oauth2 import service_account # For local testing with service account key, if needed
 from PIL import Image as PILImage
 import io
+import cv2
 
 # JSONResponse is not strictly needed if returning Pydantic model with status_code
 # from fastapi.responses import JSONResponse
@@ -26,6 +28,22 @@ import logging # Added logging
 class ContentModerationResult(BaseModel): # Corrected to BaseModel
     is_approved: bool
     rejection_reason: Optional[str] = None
+
+
+class FaceDetectionBoundingBox(BaseModel):
+    x: int
+    y: int
+    width: int
+    height: int
+    confidence: Optional[float] = None
+
+
+class FaceDetectionResponse(BaseModel):
+    image_id: Optional[uuid.UUID] = None
+    image_path: str
+    detections: List[FaceDetectionBoundingBox]
+    model: str
+    inference_seconds: float
 
 app = FastAPI()
 
@@ -184,6 +202,93 @@ async def moderate_image_content(contents: bytes) -> ContentModerationResult:
     except Exception as e:
         logger.error(f"Error during Google Cloud Vision API call: {e}")
         return ContentModerationResult(is_approved=False, rejection_reason="Content moderation check failed due to an internal error.")
+
+
+def _resolve_image_reference(image_reference: str, db: Session) -> tuple[str, Optional[uuid.UUID]]:
+    """Resolve an image reference (UUID or filesystem path) to a concrete file path."""
+    base_upload_dir = os.path.abspath(UPLOAD_DIR)
+
+    try:
+        image_id = uuid.UUID(image_reference)
+        db_image = crud.get_image(db, image_id)
+        if db_image is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image with provided ID not found.")
+        if not db_image.filepath:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Stored image does not have an accessible file path.")
+        image_path = db_image.filepath
+        if not os.path.isabs(image_path):
+            image_path = os.path.abspath(image_path)
+        if os.path.commonpath([image_path, base_upload_dir]) != base_upload_dir:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Stored image path is outside the uploads directory.")
+    except ValueError:
+        # Treat reference as a filesystem path. Allow absolute paths or paths relative to the upload directory.
+        image_id = None
+        candidate_path = image_reference
+        if not os.path.isabs(candidate_path):
+            candidate_path = os.path.join(UPLOAD_DIR, candidate_path) if not candidate_path.startswith(UPLOAD_DIR) else candidate_path
+        image_path = os.path.abspath(candidate_path)
+
+        if os.path.commonpath([image_path, base_upload_dir]) != base_upload_dir:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image path must reside within the uploads directory.")
+
+    if not os.path.exists(image_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file could not be located on disk.")
+
+    return image_path, image_id
+
+
+def detect_faces_in_image(image_path: str) -> List[FaceDetectionBoundingBox]:
+    """Detect faces in an image using OpenCV's Haar cascade detector."""
+    if not os.path.exists(image_path):
+        raise FileNotFoundError(f"Image not found at path: {image_path}")
+
+    image = cv2.imread(image_path)
+    if image is None:
+        raise ValueError("Unable to load image for face detection.")
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+    if not os.path.exists(cascade_path):
+        raise RuntimeError("Haar cascade data file is not available in the environment.")
+
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+    if face_cascade.empty():
+        raise RuntimeError("Failed to load Haar cascade classifier for face detection.")
+
+    detections = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+
+    return [
+        FaceDetectionBoundingBox(x=int(x), y=int(y), width=int(w), height=int(h), confidence=None)
+        for (x, y, w, h) in detections
+    ]
+
+
+@app.get("/api/analysis/faces/{image_reference:path}", response_model=FaceDetectionResponse)
+async def analyze_faces(image_reference: str, db: Session = Depends(get_db)) -> FaceDetectionResponse:
+    image_path, image_id = _resolve_image_reference(image_reference, db)
+
+    start_time = time.perf_counter()
+    try:
+        detections = detect_faces_in_image(image_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.exception("Face detection model error for %s: %s", image_path, exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during face detection for %s: %s", image_path, exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Face detection failed due to an unexpected error.") from exc
+
+    inference_seconds = time.perf_counter() - start_time
+
+    return FaceDetectionResponse(
+        image_id=image_id,
+        image_path=image_path,
+        detections=detections,
+        model="opencv_haar_cascade",
+        inference_seconds=inference_seconds,
+    )
 
 # Updated image upload endpoint
 @app.post("/api/images/upload", response_model=models.ImageSchema, status_code=status.HTTP_201_CREATED)
